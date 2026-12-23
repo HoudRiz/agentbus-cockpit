@@ -1196,6 +1196,249 @@ describe('one snapshot of the settings', () => {
     expect(stale(container)).toBeNull();
   });
 
+  it('retries only the instructions after the budget saved and the instructions failed', async () => {
+    const { api, state, etags } = fakeApi();
+    const { container } = await page(api);
+    const instructionsEtag = etags.instructions();
+    api.putInstructions.mockRejectedValueOnce(new Error('instructions exceed 64 KiB'));
+    await pick(container, '[data-part="context"]');
+    const budget = field(container, 'context.history_budget');
+    const instructions = field(container, 'instructions');
+    const context = container.querySelector('[data-part="context"]')!;
+    await setValue(budget, '50');
+    await setValue(instructions, 'Too long.');
+    await click(button(container, 'Save'));
+    await flush();
+    expect(container.textContent).toContain('instructions exceed 64 KiB');
+    expect(stale(container)).toBeNull();
+    expect(context.querySelector('.pr-dirty')).not.toBeNull();
+    expect(budget.value).toBe('50');
+    expect(instructions.value).toBe('Too long.');
+    expect(api.getPolicy).toHaveBeenCalledTimes(1);
+    expect(api.getInstructions).toHaveBeenCalledTimes(1);
+
+    await setValue(instructions, 'Short.');
+    await click(button(container, 'Save'));
+    await flush();
+    expect(api.patchPolicy).toHaveBeenCalledTimes(1);
+    expect(api.putInstructions.mock.calls).toEqual([['Too long.', instructionsEtag], ['Short.', instructionsEtag]]);
+    expect(stale(container)).toBeNull();
+    expect(container.textContent).toContain('Saved.');
+    expect(context.querySelector('.pr-dirty')).toBeNull();
+    expect(state.policy.context).toEqual({ history_budget: 0.5 });
+    expect(state.instructions).toBe('Short.');
+  });
+
+  it('keeps the saved budget on Reset and uses its ETag for the next edit', async () => {
+    const { api, state, etags } = fakeApi();
+    const { container, changed } = await page(api);
+    api.putInstructions.mockRejectedValueOnce(new Error('instructions exceed 64 KiB'));
+    await pick(container, '[data-part="context"]');
+    const budget = field(container, 'context.history_budget');
+    const instructions = field(container, 'instructions');
+    await setValue(budget, '50');
+    await setValue(instructions, 'Too long.');
+    await click(button(container, 'Save'));
+    await flush();
+    const policyEtag = etags.policy();
+
+    await changed(state.info.version);
+    expect(stale(container)).toBeNull();
+    await click(button(container, 'Reset'));
+    expect(instructions.value).toBe('Be brief.');
+    expect(budget.value).toBe('50');
+    expect(container.querySelector('[data-part="context"] .pr-dirty')).toBeNull();
+
+    await setValue(budget, '60');
+    await setValue(instructions, 'Short.');
+    await click(button(container, 'Save'));
+    await flush();
+    expect(api.patchPolicy).toHaveBeenCalledTimes(2);
+    expect(api.patchPolicy).toHaveBeenLastCalledWith({ context: { history_budget: 0.6 } }, policyEtag);
+    expect(stale(container)).toBeNull();
+    expect(container.textContent).toContain('Saved.');
+    expect(state.policy.context).toEqual({ history_budget: 0.6 });
+    expect(state.instructions).toBe('Short.');
+  });
+
+  it('uses the fresh policy ETag when editing the budget again before instructions retry', async () => {
+    const { api, state, etags } = fakeApi();
+    const { container } = await page(api);
+    const instructionsEtag = etags.instructions();
+    api.putInstructions.mockRejectedValueOnce(new Error('instructions exceed 64 KiB'));
+    await pick(container, '[data-part="context"]');
+    const budget = field(container, 'context.history_budget');
+    const instructions = field(container, 'instructions');
+    await setValue(budget, '50');
+    await setValue(instructions, 'Too long.');
+    await click(button(container, 'Save'));
+    await flush();
+    const nextPolicyEtag = etags.policy();
+
+    await setValue(budget, '60');
+    await setValue(instructions, 'Short.');
+    await click(button(container, 'Save'));
+    await flush();
+    expect(api.patchPolicy).toHaveBeenCalledTimes(2);
+    expect(api.patchPolicy).toHaveBeenLastCalledWith({ context: { history_budget: 0.6 } }, nextPolicyEtag);
+    expect(api.putInstructions.mock.calls).toEqual([['Too long.', instructionsEtag], ['Short.', instructionsEtag]]);
+    expect(stale(container)).toBeNull();
+    expect(container.textContent).toContain('Saved.');
+    expect(state.policy.context).toEqual({ history_budget: 0.6 });
+    expect(state.instructions).toBe('Short.');
+  });
+
+  it('keeps the saved budget and shows Changed elsewhere when instructions fail with 412', async () => {
+    const { api, state, changed: elsewhere } = fakeApi();
+    const { container } = await page(api);
+    await pick(container, '[data-part="context"]');
+    const budget = field(container, 'context.history_budget');
+    const instructions = field(container, 'instructions');
+    await setValue(budget, '50');
+    await setValue(instructions, 'Mine.');
+    state.instructions = 'Theirs.';
+    elsewhere();
+    await click(button(container, 'Save'));
+    await flush();
+    expect(api.patchPolicy).toHaveBeenCalledTimes(1);
+    expect(api.putInstructions).toHaveBeenCalledTimes(1);
+    expect(stale(container)).toContain('Changed elsewhere.');
+    expect(budget.value).toBe('50');
+    expect(instructions.value).toBe('Mine.');
+    expect(state.policy.context).toEqual({ history_budget: 0.5 });
+
+    await click(button(container, 'Reload'));
+    await click([...document.querySelectorAll('.reload-ask button')].find((b) => b.textContent === 'Reload'));
+    await flush();
+    expect(stale(container)).toBeNull();
+    expect(budget.value).toBe('50');
+    expect(instructions.value).toBe('Theirs.');
+  });
+
+  it('keeps the saved budget when an older versionless read finishes after Context PATCH', async () => {
+    const { api, state, etags } = fakeApi();
+    for (const k of ['getSettings', 'getPolicy', 'getInstructions', 'patchPolicy', 'putInstructions'] as const) {
+      const f = api[k].getMockImplementation()!;
+      api[k].mockImplementation(async (...args: unknown[]) => {
+        const { version: _, ...rest } = await (f as (...a: unknown[]) => Promise<{ value: unknown; etag: string; version?: number }>)(...args);
+        return rest as never;
+      });
+    }
+    const { container } = await page(api);
+    let releaseRead!: () => void;
+    const heldRead = new Promise<void>((r) => (releaseRead = r));
+    const readPolicy = api.getPolicy.getMockImplementation()!;
+    api.getPolicy.mockImplementationOnce(async () => {
+      const old = await readPolicy();
+      await heldRead;
+      return old;
+    });
+
+    await pick(container, '[data-part="limits"]');
+    await setValue(field(container, 'limits.max_cost_usd_per_tree'), '3');
+    await click(button(container, 'Save'));
+    await flush();
+
+    api.putInstructions.mockRejectedValueOnce(new Error('instructions exceed 64 KiB'));
+    await pick(container, '[data-part="context"]');
+    const budget = field(container, 'context.history_budget');
+    const instructions = field(container, 'instructions');
+    await setValue(budget, '50');
+    await setValue(instructions, 'Too long.');
+    await click(button(container, 'Save'));
+    await flush();
+    const freshPolicyEtag = etags.policy();
+
+    await act(async () => releaseRead());
+    await flush();
+    expect(budget.value).toBe('50');
+
+    await setValue(budget, '60');
+    await setValue(instructions, 'Short.');
+    await click(button(container, 'Save'));
+    await flush();
+    expect(api.patchPolicy).toHaveBeenLastCalledWith({ context: { history_budget: 0.6 } }, freshPolicyEtag);
+    expect(state.policy.context).toEqual({ history_budget: 0.6 });
+    expect(state.instructions).toBe('Short.');
+  });
+
+  it('drops an older versionless read that finishes after a newer refresh already cleared landed', async () => {
+    const { api, state, etags } = fakeApi();
+    for (const k of ['getSettings', 'getPolicy', 'getInstructions', 'patchPolicy', 'putInstructions'] as const) {
+      const f = api[k].getMockImplementation()!;
+      api[k].mockImplementation(async (...args: unknown[]) => {
+        const { version: _, ...rest } = await (f as (...a: unknown[]) => Promise<{ value: unknown; etag: string; version?: number }>)(...args);
+        return rest as never;
+      });
+    }
+    const { container } = await page(api);
+    let releaseRead!: () => void;
+    const heldRead = new Promise<void>((r) => (releaseRead = r));
+    const readPolicy = api.getPolicy.getMockImplementation()!;
+    api.getPolicy.mockImplementationOnce(async () => {
+      const old = await readPolicy();
+      await heldRead;
+      return old;
+    });
+
+    await pick(container, '[data-part="limits"]');
+    await setValue(field(container, 'limits.max_cost_usd_per_tree'), '3');
+    await click(button(container, 'Save'));
+    await flush();
+
+    api.putInstructions.mockRejectedValueOnce(new Error('instructions exceed 64 KiB'));
+    await pick(container, '[data-part="context"]');
+    const budget = field(container, 'context.history_budget');
+    const instructions = field(container, 'instructions');
+    await setValue(budget, '50');
+    await setValue(instructions, 'Too long.');
+    await click(button(container, 'Save'));
+    await flush();
+
+    // Another tab saves and its fresh refresh completes first, clearing landed.
+    await pick(container, '[data-part="sandbox"]');
+    await setValue(field(container, 'forbid'), 'git push\nrm');
+    await click(button(container, 'Save'));
+    await flush();
+    const freshPolicyEtag = etags.policy();
+
+    // Now the older held Limits refresh finishes late; it must be dropped.
+    await act(async () => releaseRead());
+    await flush();
+
+    await pick(container, '[data-part="context"]');
+    expect(field(container, 'context.history_budget').value).toBe('50');
+
+    await setValue(field(container, 'context.history_budget'), '60');
+    await setValue(field(container, 'instructions'), 'Short.');
+    await click(button(container, 'Save'));
+    await flush();
+    expect(api.patchPolicy).toHaveBeenLastCalledWith({ context: { history_budget: 0.6 } }, freshPolicyEtag);
+    expect(state.policy.context).toEqual({ history_budget: 0.6 });
+    expect(state.instructions).toBe('Short.');
+  });
+
+  it('clears a numerically unchanged budget text draft after an instructions-only save', async () => {
+    const { api, state, changed: elsewhere } = fakeApi();
+    const { container, changed } = await page(api);
+    await pick(container, '[data-part="context"]');
+    const budget = field(container, 'context.history_budget');
+    const instructions = field(container, 'instructions');
+    await setValue(budget, '40.0');
+    await setValue(instructions, 'Short.');
+    await click(button(container, 'Save'));
+    await flush();
+    expect(api.patchPolicy).not.toHaveBeenCalled();
+    expect(api.putInstructions).toHaveBeenCalledTimes(1);
+    expect(budget.value).toBe('40');
+
+    state.policy.context = { history_budget: 0.6 };
+    elsewhere();
+    await changed(state.info.version);
+    expect(budget.value).toBe('60');
+    expect(container.querySelector('[data-part="context"] .pr-dirty')).toBeNull();
+  });
+
   it('locks nothing while a read is in flight; a Save waits only for its own write', async () => {
     const { api, state, etags } = fakeApi();
     const { container, changed } = await page(api);

@@ -352,8 +352,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ api, onBack, onApps,
     policyEtag?: string;
     instructionsEtag?: string;
     version?: number;
+    seq?: number;
   }
   const [landed, setLanded] = useState<Landed | null>(null);
+  const writeSeq = useRef(0);
+  const snapReadAt = useRef(0);
   // Each tab's base: what the page showed when the tab's first edit began
   // (policy keys, dotted). A save checks the keys it changes against it.
   const [bases, setBases] = useState<Partial<Record<GroupId, Record<string, unknown>>>>({});
@@ -380,11 +383,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ api, onBack, onApps,
   // readAll reads the whole snapshot. A failure shows the API's words once,
   // and the page keeps what it showed. An answer with a lower version than
   // the snapshot's is dropped: a later read got there first. On an older
-  // AgentBus (no versions) the last answer wins. A read that lands while the
+  // AgentBus (no versions) the last answer wins, except a read started before
+  // a newer snapshot's save is dropped. A read that lands while the
   // page holds edits (typed after it was sent) touches nothing: it only says
   // a newer version exists. Only Reload and the read after a save (force)
   // replace the snapshot under edits.
   const readAll = useCallback(async (force = false) => {
+    const readAt = writeSeq.current;
     let got: Snapshot;
     try {
       const [info, policy, instructions] = await Promise.all([api.getSettings(), api.getPolicy(), api.getInstructions()]);
@@ -398,16 +403,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ api, onBack, onApps,
     setReadError(null);
     const cur = snapRef.current;
     if (cur && got.version !== undefined && cur.version !== undefined && got.version < cur.version) return;
+    if (cur && (got.version === undefined || cur.version === undefined) && readAt < snapReadAt.current) return;
     if (cur && !force && dirtyRef.current) {
       if (got.version === undefined || cur.version === undefined || got.version > cur.version) setElsewhere(true);
       return;
     }
+    snapReadAt.current = Math.max(snapReadAt.current, readAt);
     snapRef.current = got;
     setSnap(got);
     // The saves the snapshot covers are shown by it now.
-    setLanded((l) =>
-      l && (got.version === undefined || l.version === undefined || got.version >= l.version) ? null : l,
-    );
+    setLanded((l) => {
+      if (!l) return null;
+      const covered =
+        got.version !== undefined && l.version !== undefined ? got.version >= l.version : readAt >= (l.seq ?? 0);
+      return covered ? null : l;
+    });
   }, [api]);
 
   useEffect(() => {
@@ -501,17 +511,26 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ api, onBack, onApps,
     readAll();
   }, [elsewhere, anyDirty, readAll]);
 
-  // save runs a part's write. Success clears that part's edits and reads the
-  // whole snapshot again. A 412 says the part changed elsewhere; nothing is
-  // cleared, so Reload shows what is stored, and what a two-part save wrote
-  // first. Only this part's Save waits for its write.
-  const save = async (p: Part, write: () => Promise<Landed>, clear: () => void) => {
+  const recordLanded = (sent: Landed) => {
+    const seq = ++writeSeq.current;
+    setLanded((l) => ({
+      policy: { ...(l?.policy ?? {}), ...sent.policy },
+      instructions: sent.instructions ?? l?.instructions,
+      policyEtag: sent.policyEtag ?? l?.policyEtag,
+      instructionsEtag: sent.instructionsEtag ?? l?.instructionsEtag,
+      version: l?.version === undefined ? sent.version : sent.version === undefined ? l.version : Math.max(l.version, sent.version),
+      seq,
+    }));
+  };
+
+  // Each write records what it saved and clears those edits. When all writes
+  // succeed, save reads the whole snapshot. A 412 says it changed elsewhere.
+  const save = async (p: Part, write: () => Promise<void>) => {
     if (saving[p]) return;
     setSaving((cur) => ({ ...cur, [p]: true }));
     setMessage(null);
-    let sent: Landed;
     try {
-      sent = await write();
+      await write();
     } catch (err) {
       const e = err as Error & { status?: number };
       if (e.status === 412) setElsewhere(true);
@@ -520,14 +539,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ api, onBack, onApps,
     } finally {
       setSaving((cur) => ({ ...cur, [p]: false }));
     }
-    setLanded((l) => ({
-      policy: { ...(l?.policy ?? {}), ...sent.policy },
-      instructions: sent.instructions ?? l?.instructions,
-      policyEtag: sent.policyEtag ?? l?.policyEtag,
-      instructionsEtag: sent.instructionsEtag ?? l?.instructionsEtag,
-      version: l?.version === undefined || sent.version === undefined ? sent.version : Math.max(l.version, sent.version),
-    }));
-    clear();
     setMessage({ part: p, text: "Saved.", ok: true });
     readAll(true);
   };
@@ -549,9 +560,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ api, onBack, onApps,
       <Notice kind="error">{message.text}</Notice>
     ));
 
+  const clearPolicyDraft = (g: Group) => {
+    setDrafts((cur) => {
+      const next = { ...cur };
+      for (const c of g.controls) delete next[c.key];
+      return next;
+    });
+    setBases((b) => ({ ...b, [g.id]: undefined }));
+  };
+
   // saveGroup sends only the group's changed keys (PATCH). Context also
   // writes the instructions, when they changed: their own document (PUT).
-  // Each part goes with the ETag it was read with.
+  // The policy is stored before the instructions are sent.
   const saveGroup = (g: Group) => {
     if (!loaded) return;
     const { change, errors } = groupChange(g);
@@ -569,37 +589,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ api, onBack, onApps,
     // is refused (412).
     const pTag = policyEtag;
     const iTag = insBase ?? insEtag;
-    save(
-      g.id,
-      async () => {
-        const out: Landed = { policy: {} };
-        if (policy) {
-          const r = wrote(await api.patchPolicy(nestPolicy(change), pTag));
-          out.policy = flatPolicy(nestPolicy(change));
-          out.policyEtag = r.etag;
-          out.version = r.version;
-        }
-        if (ins) {
-          const r = wrote(await api.putInstructions(sentIns, iTag));
-          out.instructions = sentIns;
-          out.instructionsEtag = r.etag;
-          out.version = r.version;
-        }
-        return out;
-      },
-      () => {
-        setDrafts((cur) => {
-          const next = { ...cur };
-          for (const c of g.controls) delete next[c.key];
-          return next;
-        });
-        setBases((b) => ({ ...b, [g.id]: undefined }));
-        if (ins) {
-          setInsDraft(null);
-          setInsBase(null);
-        }
-      },
-    );
+    save(g.id, async () => {
+      if (policy) {
+        const sentPolicy = nestPolicy(change);
+        const r = wrote(await api.patchPolicy(sentPolicy, pTag));
+        recordLanded({ policy: flatPolicy(sentPolicy), policyEtag: r.etag, version: r.version });
+        clearPolicyDraft(g);
+      }
+      if (ins) {
+        const r = wrote(await api.putInstructions(sentIns, iTag));
+        recordLanded({ policy: {}, instructions: sentIns, instructionsEtag: r.etag, version: r.version });
+        setInsDraft(null);
+        setInsBase(null);
+        if (!policy) clearPolicyDraft(g);
+      }
+    });
   };
 
   const saveAdvanced = () => {
@@ -629,30 +633,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ api, onBack, onApps,
       return;
     }
     const pTag = policyEtag;
-    save(
-      "advanced",
-      async () => {
-        const r = wrote(await api.patchPolicy(change, pTag));
-        return { policy: flatPolicy(change), policyEtag: r.etag, version: r.version };
-      },
-      () => setAdvDraft(null),
-    );
+    save("advanced", async () => {
+      const r = wrote(await api.patchPolicy(change, pTag));
+      recordLanded({ policy: flatPolicy(change), policyEtag: r.etag, version: r.version });
+      setAdvDraft(null);
+    });
   };
 
   const info = loaded?.info.value;
   const ready = !!(loaded && info);
 
-  // reset puts a part back to the snapshot: it drops the part's edits.
+  // Reset drops the part's edits and shows what was stored.
   const reset = (p: Part) => {
     const g = GROUPS.find((x) => x.id === p);
-    if (g) {
-      setDrafts((cur) => {
-        const next = { ...cur };
-        for (const c of g.controls) delete next[c.key];
-        return next;
-      });
-    }
-    if (g) setBases((b) => ({ ...b, [g.id]: undefined }));
+    if (g) clearPolicyDraft(g);
     if (p === "context") {
       setInsDraft(null);
       setInsBase(null);
