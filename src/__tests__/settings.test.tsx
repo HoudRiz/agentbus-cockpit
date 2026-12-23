@@ -1439,6 +1439,77 @@ describe('one snapshot of the settings', () => {
     expect(container.querySelector('[data-part="context"] .pr-dirty')).toBeNull();
   });
 
+  it('does not overlay a delayed PATCH response already covered by a newer Reload snapshot', async () => {
+    const { api, state, changed: elsewhere } = fakeApi();
+    const { container, changed } = await page(api);
+    await pick(container, '[data-part="context"]');
+    const budget = field(container, 'context.history_budget');
+    const instructions = field(container, 'instructions');
+
+    // Hold Context's PATCH response while another writer saves a newer version and Reload lands it.
+    let releasePatch!: () => void;
+    const heldPatch = new Promise<void>((r) => (releasePatch = r));
+    const origPatch = api.patchPolicy.getMockImplementation()!;
+    api.patchPolicy.mockImplementationOnce(async (c: Policy, e: string) => {
+      const r = await origPatch(c, e);
+      await heldPatch;
+      return r;
+    });
+    api.putInstructions.mockRejectedValueOnce(new Error('instructions exceed 64 KiB'));
+
+    await setValue(budget, '50');
+    await setValue(instructions, 'Too long.');
+    await click(button(container, 'Save'));
+
+    // Another writer updates budget to 70 (higher version), and the user confirms Reload while PATCH is pending.
+    state.policy.context = { history_budget: 0.7 };
+    elsewhere();
+    await changed(state.info.version);
+    await click(button(container, 'Reload'));
+    await click([...document.querySelectorAll('.reload-ask button')].find((b) => b.textContent === 'Reload'));
+    await flush();
+    expect(budget.value).toBe('70');
+
+    // Now the older PATCH response arrives and Instructions fails: Reload's newer snapshot must stay intact.
+    await act(async () => releasePatch());
+    await flush();
+    expect(budget.value).toBe('70');
+  });
+
+  it('orders overlapping versionless reads started in the same write interval', async () => {
+    const { api, state } = fakeApi();
+    for (const k of ['getSettings', 'getPolicy', 'getInstructions'] as const) {
+      const f = api[k].getMockImplementation()!;
+      api[k].mockImplementation(async () => {
+        const { version: _, ...rest } = await (f as () => Promise<{ value: unknown; etag: string; version?: number }>)();
+        return rest as never;
+      });
+    }
+    const { container, changed } = await page(api);
+    await pick(container, '[data-part="sandbox"]');
+
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((r) => (releaseFirst = r));
+    const readPolicy = api.getPolicy.getMockImplementation()!;
+    api.getPolicy.mockImplementationOnce(async () => {
+      const old = await readPolicy();
+      await firstHeld;
+      return old;
+    });
+
+    // First versionless read starts with 'first', then hangs; second starts and finishes with 'second'.
+    state.policy.forbid = ['first'];
+    await changed();
+    state.policy.forbid = ['second'];
+    await changed();
+    expect(field(container, 'forbid').value).toBe('second');
+
+    // Releasing the earlier read must not overwrite 'second'.
+    await act(async () => releaseFirst());
+    await flush();
+    expect(field(container, 'forbid').value).toBe('second');
+  });
+
   it('locks nothing while a read is in flight; a Save waits only for its own write', async () => {
     const { api, state, etags } = fakeApi();
     const { container, changed } = await page(api);

@@ -356,7 +356,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ api, onBack, onApps,
   }
   const [landed, setLanded] = useState<Landed | null>(null);
   const writeSeq = useRef(0);
-  const snapReadAt = useRef(0);
+  const readSeq = useRef(0);
+  const snapReadId = useRef(0);
   // Each tab's base: what the page showed when the tab's first edit began
   // (policy keys, dotted). A save checks the keys it changes against it.
   const [bases, setBases] = useState<Partial<Record<GroupId, Record<string, unknown>>>>({});
@@ -383,12 +384,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ api, onBack, onApps,
   // readAll reads the whole snapshot. A failure shows the API's words once,
   // and the page keeps what it showed. An answer with a lower version than
   // the snapshot's is dropped: a later read got there first. On an older
-  // AgentBus (no versions) the last answer wins, except a read started before
-  // a newer snapshot's save is dropped. A read that lands while the
+  // AgentBus (no versions), a read started before a newer accepted read is
+  // dropped. A read that lands while the
   // page holds edits (typed after it was sent) touches nothing: it only says
   // a newer version exists. Only Reload and the read after a save (force)
   // replace the snapshot under edits.
   const readAll = useCallback(async (force = false) => {
+    const readId = ++readSeq.current;
     const readAt = writeSeq.current;
     let got: Snapshot;
     try {
@@ -403,12 +405,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ api, onBack, onApps,
     setReadError(null);
     const cur = snapRef.current;
     if (cur && got.version !== undefined && cur.version !== undefined && got.version < cur.version) return;
-    if (cur && (got.version === undefined || cur.version === undefined) && readAt < snapReadAt.current) return;
+    if (cur && (got.version === undefined || cur.version === undefined) && readId < snapReadId.current) return;
     if (cur && !force && dirtyRef.current) {
       if (got.version === undefined || cur.version === undefined || got.version > cur.version) setElsewhere(true);
       return;
     }
-    snapReadAt.current = Math.max(snapReadAt.current, readAt);
+    snapReadId.current = Math.max(snapReadId.current, readId);
     snapRef.current = got;
     setSnap(got);
     // The saves the snapshot covers are shown by it now.
@@ -512,6 +514,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ api, onBack, onApps,
   }, [elsewhere, anyDirty, readAll]);
 
   const recordLanded = (sent: Landed) => {
+    const curVer = snapRef.current?.version;
+    if (sent.version !== undefined && curVer !== undefined && sent.version <= curVer) return;
     const seq = ++writeSeq.current;
     setLanded((l) => ({
       policy: { ...(l?.policy ?? {}), ...sent.policy },
